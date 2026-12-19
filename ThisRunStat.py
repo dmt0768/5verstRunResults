@@ -11,6 +11,10 @@ class PageNotFound(Exception):
     pass
 
 
+class ResultsNotLoaded(Exception):
+    pass
+
+
 class DictOfList(dict):
     def add(self, key, value):
         if key in self:
@@ -37,7 +41,8 @@ class Start:
 
     def __init__(self):
         self.participants_ = dict()
-        self.users_404 = 0
+        self.unknown_runners = 0
+        self.unknown_volunteers = 0
         self.team = str()
 
     def add_participant(self, participant_id, participant: Participant):
@@ -56,7 +61,7 @@ class Start:
                 self.participants_[participant_id].club != participant.club):
             raise AttributeError("Произошло нечто ужасное. Похоже, что программа всё напутала...")
 
-        if participant.roles is not None:
+        if participant.roles:
             self.participants_[participant_id].roles.append(participant.roles[0])
 
         if participant.runner:
@@ -69,53 +74,52 @@ class Start:
         round_and_club_run_dict = DictOfList()
         round_and_club_vol_dict = DictOfList()
         for participant in self.participants_.values():
-            if participant.runner and \
-                    (participant.runs % 5 == 0 or
-                     participant.runs % 10 == 0 or
-                     participant.runs % 25 == 0) and \
-                    (participant.runs != 0) and participant.runner:
+            # 10 и 25 — частные случаи кратности 5, поэтому достаточно проверки % 5.
+            # Проверки независимые: участник может быть юбиляром и как бегун, и как волонтёр.
+            if participant.runner and participant.runs != 0 and participant.runs % 5 == 0:
                 round_and_club_run_dict.add(participant.runs, participant)
-            elif (participant.roles is not None) and \
-                    (participant.vols % 5 == 0 or
-                     participant.vols % 10 == 0 or
-                     participant.vols % 25 == 0) and \
-                    (participant.vols != 0) and \
-                    len(participant.roles):
+
+            if participant.roles and participant.vols != 0 and participant.vols % 5 == 0:
                 round_and_club_vol_dict.add(participant.vols, participant)
 
         return round_and_club_run_dict, round_and_club_vol_dict
 
     def get_rewards(self):
         rewards_dict = dict()
-        participant: Participant
-        rewards: set
-        for participant in self.participants_:
-            rewards = self.participants_[participant].rewards
-            if len(rewards):
-                rewards_dict[self.participants_[participant].name] = self.participants_[participant].rewards
+        for participant in self.participants_.values():
+            if participant.rewards:
+                # У разных людей может быть одинаковое имя, поэтому объединяем награды,
+                # а не перезаписываем записи.
+                rewards_dict.setdefault(participant.name, set()).update(participant.rewards)
         return rewards_dict
 
     def get_participants_number(self):
         return len(self.participants_) + self.get_unknown_participants_number()
 
     def get_unknown_participants_number(self):
-        return self.users_404
+        return self.unknown_runners + self.unknown_volunteers
+
+    def get_unknown_runners_number(self):
+        return self.unknown_runners
+
+    def get_unknown_volunteers_number(self):
+        return self.unknown_volunteers
 
     def get_team_text(self):
         return self.team
 
     def get_runners_number(self):
         return sum(1 for participant in self.participants_.values()
-                   if participant.runner)
+                   if participant.runner) + self.unknown_runners
 
     def get_volunteers_number(self):
         return sum(1 for participant in self.participants_.values()
-                   if participant.roles)
+                   if participant.roles) + self.unknown_volunteers
 
     def get_clubs_set(self):
         clubs = set()
         for participant in self.participants_.values():
-            if 'None' != participant.club:
+            if participant.club and participant.club != 'None':
                 clubs.add(participant.club)
 
         if clubs:
@@ -131,29 +135,42 @@ class ProcessorOfStart:
     }
 
     def __init__(self, url):
-        self.url = url
-        self.response = self.__get_url_response(url)
+        self.url = url.strip() if isinstance(url, str) else url
+        self.response = self.__get_url_response(self.url)
         self.start = Start()
 
     def process_start(self):
         soup = BeautifulSoup(self.response.text, 'html.parser')
         runners_table, volunteer_table = self.__get_tables(soup)
+        has_rows = any(
+            table is not None and table.find('tr') is not None
+            for table in (runners_table, volunteer_table)
+        )
+        if not has_rows:
+            raise ResultsNotLoaded("Результаты старта не загружены")
         self.__process_runnres_table(runners_table)
         self.__process_volunteer_table(volunteer_table)
         self.__get_vol_team_text(soup)
         return self.start
 
     def __get_url_response(self, url):
-        response = requests.get(url, headers=self.headers)
+        response = requests.get(url, headers=self.headers, timeout=30)
         if response.status_code == 200:
             return response
         else:
             raise PageNotFound("URL недоступен")
 
     def __process_runnres_table(self, runners_table):
+        if runners_table is None:
+            return
         for row in runners_table.find_all("tr"):
             try:
                 user_id = self.__userlink_to_userid(row.find("a")['href'])
+            except (AttributeError, TypeError, ValueError):
+                self.start.unknown_runners += 1
+                continue
+
+            try:
                 name = row.find("a").string
                 runs, vols = self.__parese_userstat(row.find('div', 'user-stat').find_all('span'))
                 rewards = self.__parse_rewards(row.find('div', {'class': 'table-achievments'}))
@@ -166,38 +183,63 @@ class ProcessorOfStart:
                                                                 roles=[],
                                                                 club=club,
                                                                 runner=runner))
-            except (AttributeError, TypeError):
-                self.start.users_404 += 1
+            except (AttributeError, TypeError, ValueError, IndexError) as e:
+                print(f"Пропущена строка бегуна: {e}")
 
     def __process_volunteer_table(self, volunteer_table):
+        if volunteer_table is None:
+            return
         for row in volunteer_table.find_all("tr"):
-            user_id = self.__userlink_to_userid(row.find("a")['href'])
-            name = row.find("a").string
-            runs, vols = self.__parese_userstat(row.find('div', 'user-stat').find_all('span'))
-            rewards = self.__parse_rewards(row.find('div', {'class': 'volunteer__role'}))
-            role = [row.find('div', {'class': 'volunteer__role'}).find('span', title=None).text]
-            club = self.__parse_club(row)
-            self.start.add_participant(user_id, Participant(name=name,
-                                                            runs=runs,
-                                                            vols=vols,
-                                                            rewards=rewards,
-                                                            club=club,
-                                                            roles=role))
+            try:
+                user_id = self.__userlink_to_userid(row.find("a")['href'])
+            except (AttributeError, TypeError, ValueError):
+                self.start.unknown_volunteers += 1
+                continue
+
+            try:
+                name = row.find("a").string
+                runs, vols = self.__parese_userstat(row.find('div', 'user-stat').find_all('span'))
+                rewards = self.__parse_rewards(row.find('div', {'class': 'volunteer__role'}))
+                role = [row.find('div', {'class': 'volunteer__role'}).find('span', title=None).text]
+                club = self.__parse_club(row)
+                self.start.add_participant(user_id, Participant(name=name,
+                                                                runs=runs,
+                                                                vols=vols,
+                                                                rewards=rewards,
+                                                                club=club,
+                                                                roles=role))
+            except (AttributeError, TypeError, ValueError, IndexError) as e:
+                print(f"Пропущена строка волонтёра: {e}")
         return
 
     def __get_vol_team_text(self, soup):
-        ans = soup.find('div', {'class': 'volunteer-list'}).text.strip().replace('\n', ' ')
+        team_div = soup.find('div', {'class': 'volunteer-list'})
+        if team_div is None:
+            self.start.team = ''
+            return
+        ans = team_div.text.strip().replace('\n', ' ')
         self.start.team = re.sub(' +', ' ', ans)
 
     @staticmethod
     def __get_tables(soup):
-        runners_table = soup.find("table", {'id': 'results-table_runner'}).tbody
-        volunteer_table = soup.find('th', string="Волонтёр").parent.parent.parent.tbody
+        runners_table_el = soup.find("table", {'id': 'results-table_runner'})
+        runners_table = runners_table_el.tbody if runners_table_el is not None else None
+
+        volunteer_table = None
+        volunteer_header = soup.find(
+            'th', string=lambda value: value is not None and value.strip() == 'Волонтёр'
+        )
+        if volunteer_header is not None:
+            volunteer_table_el = volunteer_header.find_parent('table')
+            if volunteer_table_el is not None:
+                volunteer_table = volunteer_table_el.tbody
+
         return runners_table, volunteer_table
 
     @staticmethod
     def __userlink_to_userid(link: str):
-        user_id = link.split('/')[-1]
+        path = urlparse(link).path.rstrip('/')
+        user_id = path.split('/')[-1]
         try:
             int(user_id)
         except ValueError:
@@ -230,23 +272,41 @@ class ProcessorOfStart:
     def __parse_club(row):
         for link in row.find_all('a', href=True):
             if '/clubs/' in link['href']:
-                if '' != link.string:
-                    return str(link.string).strip()
-                else:
-                    return None
+                club_name = link.get_text(strip=True)
+                if club_name:
+                    return club_name
+                return None
 
         return None
 
 
 def is_valid_result_url(url):
+    if not isinstance(url, str):
+        return False
+
     try:
-        urlparse(url)
-        if ('https://5verst.ru' == url[:17]) and ('results' in url):
-            return True
-        else:
-            return False
+        parsed = urlparse(url.strip())
+        hostname = parsed.hostname
+        port = parsed.port
     except ValueError:
         return False
+
+    if parsed.scheme != 'https' or hostname != '5verst.ru':
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if port not in (None, 443):
+        return False
+
+    parts = parsed.path.rstrip('/').split('/')
+    if len(parts) != 4 or parts[0] != '' or parts[2] != 'results':
+        return False
+
+    location, result_id = parts[1], parts[3]
+    if not location:
+        return False
+
+    return result_id == 'latest' or re.fullmatch(r'\d{2}\.\d{2}\.\d{4}', result_id) is not None
 
 def print_run_clubs(run_clubs: set):
     ans = ""
@@ -303,7 +363,7 @@ if __name__ == '__main__':
     DEBUG = True
 
     if DEBUG:
-        link = 'https://5verst.ru/filatovlug/results/latest/'
+        link = 'https://5verst.ru/gorkypark/results/16.09.2023//'
         link_valid = is_valid_result_url(link)
     else:
         link = input('Скопируйте ссылку: \n')
@@ -320,9 +380,18 @@ if __name__ == '__main__':
         start = PS.process_start()
         [round_runs, round_vols] = start.get_round_clubs_runs_and_vols()
         answer = str()
-        answer += 'Всего участников: ' + str(start.get_participants_number()) + '\n'
-        answer += 'Всего бегунов: ' + str(start.get_runners_number()) + '\n'
-        answer += 'Всего волонтёров: ' + str(start.get_volunteers_number()) + '\n'
+        answer += (
+            'Всего участников: ' + str(start.get_participants_number()) +
+            ' (из них неизвестных: ' + str(start.get_unknown_participants_number()) + ')\n'
+        )
+        answer += (
+            'Всего бегунов: ' + str(start.get_runners_number()) +
+            ' (из них неизвестных: ' + str(start.get_unknown_runners_number()) + ')\n'
+        )
+        answer += (
+            'Всего волонтёров: ' + str(start.get_volunteers_number()) +
+            ' (из них неизвестных: ' + str(start.get_unknown_volunteers_number()) + ')\n'
+        )
         answer += 'Всего неизвестных: ' + str(start.get_unknown_participants_number()) + '\n' + '\n'
         answer += start.get_team_text() + '\n' + '\n'
         answer += 'Беговые клубы на сегодняшнем старте: \n' + print_run_clubs(start.get_clubs_set())
