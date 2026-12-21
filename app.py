@@ -4,7 +4,6 @@ import threading
 import requests
 import time
 import os
-from datetime import datetime, timedelta, timezone
 from ThisRunStat import *
 
 app = Flask(__name__)
@@ -28,10 +27,7 @@ if not TOKEN:
     raise ValueError("Не удалось загрузить токен бота")
 
 bot = telebot.TeleBot(TOKEN)
-RENDER_URL = (
-    os.getenv('RENDER_URL', 'https://fiveverstrunresults.onrender.com')
-    or 'https://fiveverstrunresults.onrender.com'
-)
+RENDER_URL = os.getenv('RENDER_URL', 'https://fiveverstrunresults.onrender.com')
 
 
 def _utf16_length(text):
@@ -99,55 +95,14 @@ def _send_long_text(message, text):
             break
 
 
-def _parse_hour(value, default):
-    try:
-        hour = int(str(value).strip())
-    except (TypeError, ValueError):
-        return default
-    if 0 <= hour <= 23:
-        return hour
-    return default
-
-
-# Ночью (по Москве) не пингуем — сервис спит, днём пингуем каждые 5 минут.
-PING_DAY_INTERVAL = 300
-PING_NIGHT_START_HOUR = _parse_hour(os.getenv('PING_NIGHT_START_HOUR'), 0)
-PING_NIGHT_END_HOUR = _parse_hour(os.getenv('PING_NIGHT_END_HOUR'), 8)
-MSK = timezone(timedelta(hours=3))
-
-
-def is_night_time(now=None):
-    if PING_NIGHT_START_HOUR == PING_NIGHT_END_HOUR:
-        return False
-    now = now or datetime.now(MSK)
-    hour = now.astimezone(MSK).hour
-    if PING_NIGHT_START_HOUR < PING_NIGHT_END_HOUR:
-        return PING_NIGHT_START_HOUR <= hour < PING_NIGHT_END_HOUR
-    return hour >= PING_NIGHT_START_HOUR or hour < PING_NIGHT_END_HOUR
-
-
 def ping():
     while True:
-        if is_night_time():
-            time.sleep(PING_DAY_INTERVAL)
-            continue
         try:
-            requests.get(RENDER_URL, timeout=10)
+            requests.get(RENDER_URL)
             print("Ping выполнен успешно")
         except Exception as e:
             print(f"Ошибка ping: {e}")
-        time.sleep(PING_DAY_INTERVAL)
-
-
-def start_ping_thread():
-    if os.getenv('DISABLE_PING', '').strip().lower() in ('1', 'true', 'yes'):
-        return
-    threading.Thread(target=ping, daemon=True).start()
-
-
-# В продакшене приложение запускается через gunicorn (см. Procfile), поэтому
-# поток ping нужно запускать при импорте модуля, а не только в __main__.
-start_ping_thread()
+        time.sleep(300)  # 5 минут
 
 
 def build_report(start):
@@ -262,4 +217,5 @@ if __name__ == '__main__':
         print("ОШИБКА: Токен бота не загружен")
         exit(1)
 
+    threading.Thread(target=ping, daemon=True).start()
     app.run(host='0.0.0.0', port=10000)
